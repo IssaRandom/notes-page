@@ -9,7 +9,7 @@ const load = (k, other) => { try { return JSON.parse(localStorage.getItem(k)) ??
 const keep = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let cfg = load("cfg", null), outbox = load("outbox", []), state = null, keys = {}, trouble = "", talking = false;
-let drafts = {}, answers = {}, last = 0, drawn = "", timer = 0, askPrint = null;
+let drafts = {}, choices = {}, answers = {}, last = 0, drawn = "", timer = 0, askPrint = null;
 
 // ---- Scrambling ----
 async function makeKeys() {
@@ -166,6 +166,20 @@ function orders() {
     done.length > 0 && [el("h2", {}, "Delivered"), el("ul", { class: "cards" }, done.map(card))]];
 }
 
+const stallMenu = (id, now, pick) => el("select", { id, onchange: e => pick(e.target.value) }, !now && el("option", { value: "" }, "Choose a stall"),
+  Object.entries(state.stalls).map(([k, v]) => el("option", { value: k, selected: k === now }, `${k} ${v}`)));
+
+function stallBox(o, about) {
+  const here = [...new Set(o.items.map(i => i.stall))].sort(), one = here.length === 1 ? here[0] : "";
+  const c = choices[o.id] ??= { stall: "", always: false }, now = c.stall || one;
+  return [el("h2", {}, "Stall"), el("p", {}, one ? `This order is for stall ${one} ${state.stalls[one]}.` : `This order is for more than one stall: ${here.join(", ")}.`),
+    el("details", { open: c.open, ontoggle: e => { c.open = e.target.open; } }, el("summary", {}, "Change the stall for the whole order"), el("div", { class: "stack" },
+      el("label", {}, "Which stall is this order for?", stallMenu("orderstall", now, v => { c.stall = v; draw(true); })),
+      o.supplier !== "Supplier not known" && el("label", { class: "pick" }, el("input", { type: "checkbox", checked: c.always, onchange: e => { c.always = e.target.checked; } }), `Use it for everything from ${o.supplier} from now on`),
+      el("button", { class: "second", disabled: !now, onclick: () => { delete choices[o.id]; send("stall", about, { order: o.id, stall: now, always: c.always }); } }, "Use for every product here")),
+      el("p", { class: "hint" }, "To change one product, open it below."))];
+}
+
 function order(o) {
   const about = `order${o.id}`, m = waitingFor(about);
   const tag = i => i.notes.length ? ["warn", "Check"] : i.job?.busy ? ["", "Working"] : i.job?.stopped ? ["warn", "Stopped"] : i.printed ? ["ok", "Printed"] : i.rrp === null ? ["", "Needs price"] : i.barcode ? ["ok", "Ready"] : ["", "Needs barcode"];
@@ -176,14 +190,15 @@ function order(o) {
       o.askVat && el("div", { class: "ask" }, el("p", {}, "Do the costs in this order include VAT?"), el("div", { class: "again" },
         el("button", { onclick: () => send("vat", about, { order: o.id, vat: "inc" }) }, "Yes, included"), el("button", { onclick: () => send("vat", about, { order: o.id, vat: "ex" }) }, "No, VAT is extra")))],
     o.notes.map(n => el("p", { class: "ask" }, n)),
+    state.stalls && o.items.length > 0 && !m && stallBox(o, about),
     el("h2", {}, "Products"),
     el("ul", { class: "rows" }, o.items.map(i => { const [c, t] = tag(i); return el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow" }, el("strong", {}, i.name),
-      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : ""))), el("span", { class: `tag ${c}` }, t))); }))];
+      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : "") + (i.stall ? ` · Stall ${i.stall}` : ""))), el("span", { class: `tag ${c}` }, t))); }))];
 }
 
 function item(i, o) {
   const about = `item${i.id}`, m = waitingFor(about), busy = m || i.job?.busy;
-  const d = drafts[i.id]?.v === i.v ? drafts[i.id] : drafts[i.id] = { v: i.v, rrp: i.rrp !== null ? money(i.rrp) : "", name: i.label, labels: String(i.labels ?? ""), bad: "" };
+  const d = drafts[i.id]?.v === i.v ? drafts[i.id] : drafts[i.id] = { v: i.v, rrp: i.rrp !== null ? money(i.rrp) : "", name: i.label, labels: String(i.labels ?? ""), stall: i.stall, bad: "" };
   const box = (k, label, mode, more) => el("label", {}, label, el("input", { id: k, inputmode: mode, value: d[k], autocomplete: "off", oninput: e => { d[k] = e.target.value; }, ...more }));
   const count = () => /^[1-9]\d{0,2}$/.test(d.labels.trim()) ? +d.labels : 0;
   const check = () => {
@@ -191,7 +206,7 @@ function item(i, o) {
     if (d.bad) draw(true);
     return !d.bad;
   };
-  const labels = () => { if (check() && (count() <= 50 || confirm(`Print ${count()} labels?`))) send("labels", about, { item: i.id, v: i.v, rrp: d.rrp.trim(), name: d.name.trim(), labels: d.labels.trim() }); };
+  const labels = () => { if (check() && (count() <= 50 || confirm(`Print ${count()} labels?`))) send("labels", about, { item: i.id, v: i.v, rrp: d.rrp.trim(), name: d.name.trim(), stall: d.stall, labels: d.labels.trim() }); };
   const same = i.rrp !== null && i.barcode && i.printed;
   return [el("a", { class: "back", href: `#order/${o.id}` }, `‹ ${o.supplier}`), el("h1", {}, i.name),
     i.notes.map(n => el("p", { class: "ask" }, n)),
@@ -203,7 +218,9 @@ function item(i, o) {
     el("div", { class: "stack" },
       el("div", {}, box("rrp", "Selling price (£)", "decimal"),
         i.suggested ? el("p", { class: "hint" }, "Suggested ", el("button", { class: "small", onclick: () => { d.rrp = money(i.suggested); draw(true); } }, `Use £${money(i.suggested)}`)) : null),
-      box("name", "Name on the label", "text", { maxlength: 80 }), el("p", { class: "hint" }, `Short and clear. This is what the till shows. Stall number ${state.stall} is added for you.`),
+      box("name", "Name on the label", "text", { maxlength: 80 }), el("p", { class: "hint" }, `Short and clear. This is what the till shows. Stall number ${d.stall || state.stall} is added for you.`),
+      state.stalls && el("div", {}, el("label", {}, "Which stall is it for?", stallMenu("stall", d.stall, v => { d.stall = v; draw(true); })),
+        el("p", { class: "hint" }, i.barcode ? `Another stall needs a new barcode. Labels already on products stay with stall ${i.stall}.` : "Remembered for the next time you order this.")),
       box("labels", "Number of labels", "numeric"),
       d.bad && el("p", { class: "ask bad", role: "alert" }, d.bad),
       !state.auto && el("p", { class: "ask" }, "Making barcodes is not switched on yet."),
