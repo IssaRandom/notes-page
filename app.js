@@ -153,6 +153,7 @@ function orders() {
   const card = o => el("li", { class: "card" },
     el("a", { class: "cardlink", href: `#order/${o.id}` }, el("h3", {}, o.supplier),
       o.delivered ? el("p", { class: "when" }, `Delivered ${o.deliveredOn}`) : o.due ? el("p", { class: "when" + (o.late ? " late" : "") }, `${o.late ? "Was due" : "Due"} ${o.due}`) : el("p", { class: "when late" }, "Delivery date not known"),
+      !o.delivered && (o.sent || o.invoiced) && el("p", { class: "quiet" }, o.sent ? `Sent ${o.sent}` : `Invoiced ${o.invoiced}`),
       o.was && !o.delivered && el("p", { class: "moved" }, `Date changed. It was ${o.was}.`),
       el("p", { class: "quiet" }, plural(o.items.length, "product") + (o.no ? ` · Order ${o.no}` : ""))));
   const m = waitingFor("check"), mail = state.mail, open = state.orders.filter(o => !o.delivered), done = state.orders.filter(o => o.delivered);
@@ -161,9 +162,23 @@ function orders() {
     mail.on && el("p", { class: "quiet" }, `Email is checked every 30 minutes.${mail.checked ? ` Last checked ${mail.checked}.` : ""}`),
     mail.problem && el("p", { class: "ask" }, mail.problem),
     state.checks > 0 && el("p", { class: "ask" }, `${plural(state.checks, "thing")} to check. Some can only be answered on the label computer.`),
-    !state.orders.length && el("p", { class: "empty" }, "No orders yet."),
+    !state.orders.length && !state.past?.length && el("p", { class: "empty" }, "No orders yet."),
     open.length > 0 && [el("h2", {}, "On the way"), el("ul", { class: "cards" }, open.map(card))],
-    done.length > 0 && [el("h2", {}, "Delivered"), el("ul", { class: "cards" }, done.map(card))]];
+    done.length > 0 && [el("h2", {}, "Delivered"), el("ul", { class: "cards" }, done.map(card))],
+    state.past?.length > 0 && el("details", { open: pastOpen, ontoggle: e => { pastOpen = e.target.open; } }, el("summary", {}, `Past orders (${state.past.length})`),
+      el("ul", { class: "rows" }, state.past.map(o => el("li", {}, el("a", { href: `#past/${o.id}` }, el("span", { class: "grow" }, el("strong", {}, o.supplier),
+        el("span", { class: "quiet" }, [o.ordered, plural(o.items.length, "product"), o.no && `Order ${o.no}`, o.deliveredOn && `Delivered ${o.deliveredOn}`].filter(Boolean).join(" · "))))))))];
+}
+
+let pastOpen = false;
+function past(o) {
+  const about = `order${o.id}`, m = waitingFor(about);
+  return [el("a", { class: "back", href: "#" }, "‹ All orders"), el("h1", {}, o.supplier),
+    el("p", { class: "when" }, o.deliveredOn ? `Delivered ${o.deliveredOn}` : "Older order. Delivery date not known."),
+    el("p", { class: "quiet" }, [o.no && `Order ${o.no}`, o.ordered && `Ordered ${o.ordered}`].filter(Boolean).join(" · ")),
+    el("h2", {}, "Products"),
+    el("ul", { class: "plain" }, o.items.map(([name, qty, cost]) => el("li", {}, name, " ", el("span", { class: "quiet" }, [qty ? `${qty} ordered` : "Quantity not clear", cost && `cost £${cost}`].filter(Boolean).join(" · "))))),
+    m ? waiting(m) : [answer(about), el("p", {}, el("button", { class: "second", onclick: () => send("delivered", about, { order: o.id, yes: false }) }, "This has not been delivered"))]];
 }
 
 const stallMenu = (id, now, pick) => el("select", { id, onchange: e => pick(e.target.value) }, !now && el("option", { value: "" }, "Choose a stall"),
@@ -239,12 +254,12 @@ function draw(now) {
   if (!state) return main.replaceChildren();
   const [kind, id] = location.hash.slice(1).split("/");
   const all = state.orders.flatMap(o => o.items.map(i => [i, o]));
-  const hit = kind === "item" && all.find(([i]) => i.id === +id), o = kind === "order" && state.orders.find(o => o.id === +id);
+  const hit = kind === "item" && all.find(([i]) => i.id === +id), o = kind === "order" && state.orders.find(o => o.id === +id), old = kind === "past" && state.past?.find(o => o.id === +id);
   const what = JSON.stringify([kind, id, state, answers, outbox.map(m => [m.id, m.sent, slow(m)])]);
   if (!now && what === drawn) return;
   const f = document.activeElement, at = f?.tagName === "INPUT" ? [f.id, f.selectionStart, f.selectionEnd] : null;
   drawn = what;
-  main.replaceChildren(...[hit ? item(...hit) : o ? order(o) : orders()].flat(9).filter(Boolean));
+  main.replaceChildren(...[hit ? item(...hit) : o ? order(o) : old ? past(old) : orders()].flat(9).filter(Boolean));
   if (at && document.getElementById(at[0])) { const b = document.getElementById(at[0]); b.focus(); try { b.setSelectionRange(at[1], at[2]); } catch {} }  // keep typing where she was
 }
 
