@@ -193,7 +193,7 @@ function order(o) {
     state.stalls && o.items.length > 0 && !m && stallBox(o, about),
     el("h2", {}, "Products"),
     el("ul", { class: "rows" }, o.items.map(i => { const [c, t] = tag(i); return el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow" }, el("strong", {}, i.name),
-      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : "") + (i.stall ? ` · Stall ${i.stall}` : ""))), el("span", { class: `tag ${c}` }, t))); }))];
+      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : "") + (i.why?.[1] ? " · Check the stall" : i.stall ? ` · Stall ${i.stall}` : ""))), el("span", { class: `tag ${c}` }, t))); }))];
 }
 
 function item(i, o) {
@@ -219,6 +219,7 @@ function item(i, o) {
       el("div", {}, box("rrp", "Selling price (£)", "decimal"),
         i.suggested ? el("p", { class: "hint" }, "Suggested ", el("button", { class: "small", onclick: () => { d.rrp = money(i.suggested); draw(true); } }, `Use £${money(i.suggested)}`)) : null),
       box("name", "Name on the label", "text", { maxlength: 80 }), el("p", { class: "hint" }, `Short and clear. This is what the till shows. Stall number ${d.stall || state.stall} is added for you.`),
+      state.stalls && i.why?.[0] && el("p", { class: i.why[1] ? "ask" : "hint" }, i.why[0]),
       state.stalls && el("div", {}, el("label", {}, "Which stall is it for?", stallMenu("stall", d.stall, v => { d.stall = v; draw(true); })),
         el("p", { class: "hint" }, i.barcode ? `Another stall needs a new barcode. Labels already on products stay with stall ${i.stall}.` : "Remembered for the next time you order this.")),
       box("labels", "Number of labels", "numeric"),
