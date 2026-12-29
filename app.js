@@ -1,7 +1,7 @@
 // The phone's side of the letterbox. It holds no orders: they arrive scrambled and are unscrambled here.
 // Words from suppliers are only ever shown as text, never as page code.
 "use strict";
-const API = "https://api.github.com", STATE = "from-pc/state.bin";
+const API = "https://api.github.com", STATE = "from-pc/state.bin", BARCODES = "from-pc/barcodes.bin";
 const main = document.getElementById("main"), line = document.getElementById("line");
 const bytes = t => Uint8Array.from(atob(t.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
 const text64 = b => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
@@ -10,6 +10,7 @@ const keep = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 
 let cfg = load("cfg", null), outbox = load("outbox", []), state = null, keys = {}, trouble = "", talking = false;
 let drafts = {}, choices = {}, answers = {}, last = 0, drawn = "", timer = 0, askPrint = null;
+let barcodes = null, fetching = false, look = { q: "", stall: "" }, fresh = null, copies = {}, pressed = {};  // the barcode list is kept in memory only
 
 // ---- Scrambling ----
 async function makeKeys() {
@@ -57,6 +58,21 @@ async function post(m) {
   throw new Trouble("That did not go through yet. It will try again by itself.");
 }
 
+// The portal's past barcodes: fetched when she opens the search, and again only when the label computer has a newer list.
+async function fetchBarcodes() {
+  const want = state?.barcodes?.stamp;
+  if (!want || fetching || barcodes?.stamp === want) return;
+  fetching = true;
+  try {
+    const r = await ask("GET", BARCODES, null, "application/vnd.github.raw+json");
+    if (r.ok) barcodes = await unseal(BARCODES, new Uint8Array(await r.arrayBuffer()));
+  } catch (e) { if (!(e instanceof Trouble)) console.error(e); }  // talk() shows signal trouble, and drawing tries again
+  fetching = false;
+  if (barcodes) draw(true);
+}
+// Every barcode she can search: [code, stall, name, pence], the app's newest first.
+const allBarcodes = () => [...(state.barcodes?.made || []), ...(barcodes?.rows || [])];
+
 async function talk() {
   if (talking || !cfg) return;
   talking = true;
@@ -94,6 +110,7 @@ async function send(kind, about, more) {
   const id = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, "0")).join("");
   const at = Date.now();
   delete answers[about];
+  pressed[about] = id;
   const body = text64(await seal(`to-pc/${id}.bin`, { id, kind, at, ...more }));
   outbox.push({ id, kind, about, at, body, sent: false, words: more?.labels ? `${plural(+more.labels, "label")}${more.rrp ? ` at £${more.rrp.replace("£", "").trim()}` : ""}` : "" });
   keep("outbox", outbox);  // kept even if the page closes; a repeat of the same press is only done once
@@ -155,9 +172,10 @@ function orders() {
       o.delivered ? el("p", { class: "when" }, `Delivered ${o.deliveredOn}`) : o.due ? el("p", { class: "when" + (o.late ? " late" : "") }, `${o.late ? "Was due" : "Due"} ${o.due}`) : el("p", { class: "when late" }, "Delivery date not known"),
       !o.delivered && (o.sent || o.invoiced) && el("p", { class: "quiet" }, o.sent ? `Sent ${o.sent}` : `Invoiced ${o.invoiced}`),
       o.was && !o.delivered && el("p", { class: "moved" }, `Date changed. It was ${o.was}.`),
-      el("p", { class: "quiet" }, plural(o.items.length, "product") + (o.no ? ` · Order ${o.no}` : ""))));
+      el("p", { class: "quiet" }, plural(o.items.filter(i => !i.skip).length, "product") + (o.no ? ` · Order ${o.no}` : ""))));
   const m = waitingFor("check"), mail = state.mail, open = state.orders.filter(o => !o.delivered), done = state.orders.filter(o => o.delivered);
   return [el("h1", {}, "Orders"),
+    state.barcodes && el("div", { class: "again" }, el("button", { onclick: () => go("#find") }, "Find a barcode"), el("button", { onclick: () => { fresh = null; go("#new"); } }, "New label")),
     m ? waiting(m) : [answer("check"), el("button", { class: "main", onclick: () => send("check", "check") }, "Check for new orders")],
     mail.on && el("p", { class: "quiet" }, `Email is checked every 30 minutes.${mail.checked ? ` Last checked ${mail.checked}.` : ""}`),
     mail.problem && el("p", { class: "ask" }, mail.problem),
@@ -185,7 +203,7 @@ const stallMenu = (id, now, pick) => el("select", { id, onchange: e => pick(e.ta
   Object.entries(state.stalls).map(([k, v]) => el("option", { value: k, selected: k === now }, `${k} ${v}`)));
 
 function stallBox(o, about) {
-  const here = [...new Set(o.items.map(i => i.stall))].sort(), one = here.length === 1 ? here[0] : "";
+  const here = [...new Set(o.items.filter(i => !i.skip).map(i => i.stall))].sort(), one = here.length === 1 ? here[0] : "";
   const c = choices[o.id] ??= { stall: "", always: false }, now = c.stall || one;
   return [el("h2", {}, "Stall"), el("p", {}, one ? `This order is for stall ${one} ${state.stalls[one]}.` : `This order is for more than one stall: ${here.join(", ")}.`),
     el("details", { open: c.open, ontoggle: e => { c.open = e.target.open; } }, el("summary", {}, "Change the stall for the whole order"), el("div", { class: "stack" },
@@ -195,9 +213,84 @@ function stallBox(o, about) {
       el("p", { class: "hint" }, "To change one product, open it below."))];
 }
 
+// ---- Labels without an order: find an old barcode, or make a new label ----
+const OWN = { id: "own", own: true, supplier: "New label" };
+const everyItem = () => [...state.orders.flatMap(o => o.items.map(i => [i, o])), ...(state.own || []).map(i => [i, OWN])];
+
+function progress(about) {  // what became of the last press here
+  const hit = pressed[about] && everyItem().find(([i]) => i.job?.by === pressed[about]), i = hit?.[0];
+  return [answer(about), i && !answers[about]?.text && el("div", { class: i.job.stopped ? "ask" : "notice" }, el("p", { role: "status" }, i.job.text),
+    !i.job.busy && el("p", {}, el("a", { href: `#item/${i.id}` }, i.job.stopped ? "Open it to try again" : "Open this label")))];
+}
+const plain = t => t.toLowerCase().replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim();
+const price = p => `£${money(p)}`;
+
+function find() {
+  fetchBarcodes();
+  const b = state.barcodes || {}, all = allBarcodes(), q = plain(look.q), digits = look.q.replace(/[\s-]/g, ""), m = waitingFor("read");
+  const hits = !q ? [] : all.filter(([code, stall, name]) => (!look.stall || stall === look.stall) && (/^\d{4,}$/.test(digits) && code.includes(digits) || q.split(" ").every(w => plain(name).includes(w))));
+  const wait = b.stamp && barcodes?.stamp !== b.stamp;
+  return [el("a", { class: "back", href: "#" }, "‹ All orders"), el("h1", {}, "Find a barcode"),
+    el("div", { class: "stack" }, el("label", {}, "Name or barcode number", el("input", { id: "q", type: "search", autocomplete: "off", value: look.q, oninput: e => { look.q = e.target.value; draw(true); } })),
+      el("label", {}, "Stall", el("select", { id: "qstall", onchange: e => { look.stall = e.target.value; draw(true); } }, el("option", { value: "" }, "All stalls"),
+        Object.entries(state.stalls).map(([k, v]) => el("option", { value: k, selected: k === look.stall }, `${k} ${v}`))))),
+    wait && el("p", { class: "quiet", role: "status" }, "Fetching the list of barcodes…"),
+    q && !(wait && !hits.length) && el("p", { class: "quiet", role: "status" }, !hits.length ? "Nothing found. Try fewer words, or part of a word." : hits.length > 50 ? `${hits.length.toLocaleString("en-GB")} found. Showing the first 50. Add a word to narrow it down.` : `${hits.length} found.`),
+    hits.length > 0 && el("ul", { class: "rows" }, hits.slice(0, 50).map(([code, stall, name, p]) => el("li", {}, el("a", { href: `#code/${code}` }, el("span", { class: "grow" }, el("strong", {}, name),
+      el("span", { class: "quiet" }, `Stall ${stall} · ${code}`)), el("span", { class: "tag" }, price(p)))))),
+    q && !hits.length && !wait && el("p", {}, el("button", { class: "second", onclick: () => { fresh = { name: look.q.trim().slice(0, 75), rrp: "", stall: look.stall || state.stall, labels: "", bad: "" }; go("#new"); } }, "Make a new label instead")),
+    el("p", { class: "hint" }, all.length ? `${all.length.toLocaleString("en-GB")} barcodes from the shop’s portal${b.read ? `, read ${b.read}` : ""}.` : wait ? "" : "The label computer has not read the portal’s barcodes yet."),
+    b.problem && el("p", { class: "ask" }, b.problem),
+    m ? waiting(m) : b.reading ? el("p", { class: "notice", role: "status" }, "Reading the portal now. This takes a minute or two.") : [answer("read"), el("button", { class: "second", onclick: () => send("read", "read") }, "Read the portal again now")]];
+}
+
+function oneCode(code) {
+  fetchBarcodes();
+  const hit = allBarcodes().find(r => r[0] === code), back = el("a", { class: "back", href: "#find" }, "‹ Back to search");
+  if (!hit) return [back, el("h1", {}, "Barcode"), el("p", { class: "quiet", role: "status" }, state.barcodes?.stamp && barcodes?.stamp !== state.barcodes.stamp ? "Fetching the list of barcodes…" : "This barcode is not in the list any more.")];
+  const [, stall, name, p] = hit, about = `code${code}`, m = waitingFor(about), n = () => /^[1-9]\d{0,2}$/.test((copies[code] || "").trim()) ? +copies[code] : 0;
+  const busy = everyItem().some(([i]) => i.job?.busy && i.barcode === code);
+  return [back, el("h1", {}, name), el("dl", { class: "facts" }, el("div", {}, el("dt", {}, "Price"), el("dd", {}, price(p))), el("div", {}, el("dt", {}, "Stall"), el("dd", {}, stall, el("small", {}, state.stalls[stall] || "")))),
+    el("p", { class: "quiet" }, `Barcode ${code}`), m ? waiting(m) : progress(about),
+    el("div", { class: "stack" }, el("label", {}, "Number of labels", el("input", { id: "n", inputmode: "numeric", autocomplete: "off", value: copies[code] || "", oninput: e => { copies[code] = e.target.value; } })),
+      copies.bad === code && el("p", { class: "ask bad", role: "alert" }, "Type the number of labels, like 6"),
+      el("button", { class: "main", disabled: !!m || busy, onclick: () => {
+        copies.bad = n() ? "" : code;
+        if (!n()) return draw(true);
+        if (n() <= 50 || confirm(`Print ${n()} labels?`)) send("reprint", about, { code, labels: String(n()) });
+      } }, "Print labels"),
+      el("p", { class: "hint" }, "Prints with this same barcode. No new one is made."),
+      el("button", { class: "second", onclick: () => { fresh = { name: name.slice(0, 75), rrp: money(p), stall, labels: "", bad: "" }; go("#new"); } }, "Change the price, name or stall"))];
+}
+
+function newLabel() {
+  fetchBarcodes();
+  const d = fresh ??= { name: "", rrp: "", stall: state.stall, labels: "", bad: "" }, m = waitingFor("new");
+  const box = (k, label, mode, more) => el("label", {}, label, el("input", { id: `new${k}`, inputmode: mode, value: d[k], autocomplete: "off", oninput: e => { d[k] = e.target.value; }, ...more }));
+  const make = () => {
+    const rrp = d.rrp.replace("£", "").trim(), n = /^[1-9]\d{0,2}$/.test(d.labels.trim()) ? +d.labels : 0;
+    d.bad = !d.name.trim() ? "Type a name for the label" : !/^\d{1,5}(\.\d{1,2})?$/.test(rrp) || !parseFloat(rrp) ? "Type the price like 4.99" : !n ? "Type the number of labels, like 6" : "";
+    if (d.bad) return draw(true);
+    if (n > 50 && !confirm(`Print ${n} labels?`)) return;
+    const { name, stall } = d;
+    fresh = { name: "", rrp: "", stall, labels: "", bad: "" };  // ready for the next one
+    send("new", "new", { name: name.trim(), rrp, stall, labels: String(n) });
+  };
+  return [el("a", { class: "back", href: "#" }, "‹ All orders"), el("h1", {}, "New label"), m ? waiting(m) : progress("new"),
+    el("div", { class: "stack" }, box("name", "Name on the label", "text", { maxlength: 75 }), el("p", { class: "hint" }, "Short and clear. This is what the till shows. Your stall number is added for you."),
+      box("rrp", "Selling price (£)", "decimal"), el("label", {}, "Which stall is it for?", stallMenu("newstall", d.stall, v => { d.stall = v; })), box("labels", "Number of labels", "numeric"),
+      d.bad && el("p", { class: "ask bad", role: "alert" }, d.bad),
+      !state.auto && el("p", { class: "ask" }, "Making barcodes is not switched on yet."),
+      el("button", { class: "main", disabled: !!m || !state.auto, onclick: make }, "Get barcode and print labels"),
+      el("p", { class: "hint" }, "If the portal already has this name, price and stall, that barcode is used again.")),
+    state.own?.length > 0 && [el("h2", {}, "Made before"), el("ul", { class: "rows" }, state.own.map(i => { const [c, t] = tag(i); return el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow" }, el("strong", {}, i.label),
+      el("span", { class: "quiet" }, `${i.rrp !== null ? `${price(i.rrp)} · ` : ""}Stall ${i.stall}`)), el("span", { class: `tag ${c}` }, t))); }))]];
+}
+
+const tag = i => i.notes.length ? ["warn", "Check"] : i.job?.busy ? ["", "Working"] : i.job?.stopped ? ["warn", "Stopped"] : i.printed ? ["ok", "Printed"] : i.rrp === null ? ["", "Needs price"] : i.barcode ? ["ok", "Ready"] : ["", "Needs barcode"];
+
 function order(o) {
   const about = `order${o.id}`, m = waitingFor(about);
-  const tag = i => i.notes.length ? ["warn", "Check"] : i.job?.busy ? ["", "Working"] : i.job?.stopped ? ["warn", "Stopped"] : i.printed ? ["ok", "Printed"] : i.rrp === null ? ["", "Needs price"] : i.barcode ? ["ok", "Ready"] : ["", "Needs barcode"];
   return [el("a", { class: "back", href: "#" }, "‹ All orders"), el("h1", {}, o.supplier),
     el("p", { class: "when" }, o.due ? `Expected ${o.due}` : "Delivery date not known"), o.no && el("p", { class: "quiet" }, `Order ${o.no}`),
     m ? waiting(m) : [answer(about), el("div", { class: "switch", role: "group", "aria-label": "Has this order been delivered?" },
@@ -205,14 +298,17 @@ function order(o) {
       o.askVat && el("div", { class: "ask" }, el("p", {}, "Do the costs in this order include VAT?"), el("div", { class: "again" },
         el("button", { onclick: () => send("vat", about, { order: o.id, vat: "inc" }) }, "Yes, included"), el("button", { onclick: () => send("vat", about, { order: o.id, vat: "ex" }) }, "No, VAT is extra")))],
     o.notes.map(n => el("p", { class: "ask" }, n)),
-    state.stalls && o.items.length > 0 && !m && stallBox(o, about),
+    state.stalls && o.items.some(i => !i.skip) && !m && stallBox(o, about),
     el("h2", {}, "Products"),
-    el("ul", { class: "rows" }, o.items.map(i => { const [c, t] = tag(i); return el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow" }, el("strong", {}, i.name),
-      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : "") + (i.why?.[1] ? " · Check the stall" : i.stall ? ` · Stall ${i.stall}` : ""))), el("span", { class: `tag ${c}` }, t))); }))];
+    el("ul", { class: "rows" }, o.items.filter(i => !i.skip).map(i => { const [c, t] = tag(i); return el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow" }, el("strong", {}, i.name),
+      el("span", { class: "quiet" }, (i.qty ? `${i.qty} ordered` : "Quantity not clear") + (i.rrp !== null ? ` · £${money(i.rrp)}` : "") + (i.why?.[1] ? " · Check the stall" : i.stall ? ` · Stall ${i.stall}` : ""))), el("span", { class: `tag ${c}` }, t))); })),
+    o.items.some(i => i.skip) && [el("h2", {}, "Not for the stall"), el("ul", { class: "rows" }, o.items.filter(i => i.skip).map(i => el("li", {}, el("a", { href: `#item/${i.id}` }, el("span", { class: "grow quiet" }, i.name)))))]];
 }
 
 function item(i, o) {
   const about = `item${i.id}`, m = waitingFor(about), busy = m || i.job?.busy;
+  if (i.skip) return [el("a", { class: "back", href: `#order/${o.id}` }, `‹ ${o.supplier}`), el("h1", {}, i.name), m ? waiting(m) : [answer(about),
+    el("p", {}, "This is marked as not for the stall."), el("button", { class: "second", onclick: () => send("skip", about, { item: i.id, yes: false }) }, "Put it back")]];
   const d = drafts[i.id]?.v === i.v ? drafts[i.id] : drafts[i.id] = { v: i.v, rrp: i.rrp !== null ? money(i.rrp) : "", name: i.label, labels: String(i.labels ?? ""), stall: i.stall, bad: "" };
   const box = (k, label, mode, more) => el("label", {}, label, el("input", { id: k, inputmode: mode, value: d[k], autocomplete: "off", oninput: e => { d[k] = e.target.value; }, ...more }));
   const count = () => /^[1-9]\d{0,2}$/.test(d.labels.trim()) ? +d.labels : 0;
@@ -223,9 +319,9 @@ function item(i, o) {
   };
   const labels = () => { if (check() && (count() <= 50 || confirm(`Print ${count()} labels?`))) send("labels", about, { item: i.id, v: i.v, rrp: d.rrp.trim(), name: d.name.trim(), stall: d.stall, labels: d.labels.trim() }); };
   const same = i.rrp !== null && i.barcode && i.printed;
-  return [el("a", { class: "back", href: `#order/${o.id}` }, `‹ ${o.supplier}`), el("h1", {}, i.name),
+  return [el("a", { class: "back", href: o.own ? "#new" : `#order/${o.id}` }, `‹ ${o.supplier}`), el("h1", {}, i.name),
     i.notes.map(n => el("p", { class: "ask" }, n)),
-    el("dl", { class: "facts" }, el("div", {}, el("dt", {}, "Ordered"), el("dd", {}, String(i.qty ?? "Not clear"))),
+    !o.own && el("dl", { class: "facts" }, el("div", {}, el("dt", {}, "Ordered"), el("dd", {}, String(i.qty ?? "Not clear"))),
       el("div", {}, el("dt", {}, "Cost each"), el("dd", {}, i.cost ? `£${i.cost}` : "Not clear", el("small", {}, { ex: "VAT not included", inc: "VAT included", unknown: "VAT not known" }[i.vat])))),
     m ? waiting(m) : i.job?.busy ? el("p", { class: "notice", role: "status" }, i.job.text) : [answer(about),
       i.job && !answers[about]?.text && i.job.text && el("div", { class: i.job.stopped ? "ask" : "notice" }, el("p", { role: "status" }, i.job.text),
@@ -245,7 +341,8 @@ function item(i, o) {
       same && el("p", { class: "quiet" }, `Last printed ${i.printed.at}, ${plural(i.printed.copies, "label")}.`),
       same && (askPrint === i.id ? el("div", {}, el("p", {}, `Print ${plural(count(), "more label")} with the same price and barcode?`), el("div", { class: "again" },
         el("button", { disabled: busy || !count(), onclick: () => { askPrint = null; send("print", about, { item: i.id, v: i.v, labels: d.labels.trim() }); } }, "Yes, print"), el("button", { onclick: () => { askPrint = null; draw(true); } }, "No")))
-        : el("button", { class: "second", disabled: busy, onclick: () => { askPrint = i.id; draw(true); } }, "Print more of the same")))];
+        : el("button", { class: "second", disabled: busy, onclick: () => { askPrint = i.id; draw(true); } }, "Print more of the same"))),
+    !o.own && i.skip === false && [el("h2", {}, "Not something to sell?"), el("button", { class: "second", disabled: busy, onclick: () => send("skip", about, { item: i.id, yes: true }) }, "Not for the stall")]];
 }
 
 function draw(now) {
@@ -253,13 +350,12 @@ function draw(now) {
   status();
   if (!state) return main.replaceChildren();
   const [kind, id] = location.hash.slice(1).split("/");
-  const all = state.orders.flatMap(o => o.items.map(i => [i, o]));
-  const hit = kind === "item" && all.find(([i]) => i.id === +id), o = kind === "order" && state.orders.find(o => o.id === +id), old = kind === "past" && state.past?.find(o => o.id === +id);
-  const what = JSON.stringify([kind, id, state, answers, outbox.map(m => [m.id, m.sent, slow(m)])]);
+  const hit = kind === "item" && everyItem().find(([i]) => i.id === +id), o = kind === "order" && state.orders.find(o => o.id === +id), old = kind === "past" && state.past?.find(o => o.id === +id);
+  const what = JSON.stringify([kind, id, state, answers, barcodes?.stamp, outbox.map(m => [m.id, m.sent, slow(m)])]);
   if (!now && what === drawn) return;
   const f = document.activeElement, at = f?.tagName === "INPUT" ? [f.id, f.selectionStart, f.selectionEnd] : null;
   drawn = what;
-  main.replaceChildren(...[hit ? item(...hit) : o ? order(o) : old ? past(old) : orders()].flat(9).filter(Boolean));
+  main.replaceChildren(...[hit ? item(...hit) : o ? order(o) : old ? past(old) : !state.barcodes ? orders() : kind === "find" ? find() : kind === "code" ? oneCode(id) : kind === "new" ? newLabel() : orders()].flat(9).filter(Boolean));
   if (at && document.getElementById(at[0])) { const b = document.getElementById(at[0]); b.focus(); try { b.setSelectionRange(at[1], at[2]); } catch {} }  // keep typing where she was
 }
 
@@ -271,7 +367,7 @@ function readCode(t) {
   } catch { return null; }
 }
 async function use(c) {
-  cfg = c; state = null; outbox = []; answers = {}; drawn = "";
+  cfg = c; state = barcodes = null; outbox = []; answers = {}; drawn = "";
   keep("cfg", c); keep("outbox", []); keep("seq", 0);
   navigator.storage?.persist?.();
   await start();
