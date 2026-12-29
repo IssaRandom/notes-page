@@ -185,7 +185,16 @@ function orders() {
     done.length > 0 && [el("h2", {}, "Delivered"), el("ul", { class: "cards" }, done.map(card))],
     state.past?.length > 0 && el("details", { open: pastOpen, ontoggle: e => { pastOpen = e.target.open; } }, el("summary", {}, `Past orders (${state.past.length})`),
       el("ul", { class: "rows" }, state.past.map(o => el("li", {}, el("a", { href: `#past/${o.id}` }, el("span", { class: "grow" }, el("strong", {}, o.supplier),
-        el("span", { class: "quiet" }, [o.ordered, plural(o.items.length, "product"), o.no && `Order ${o.no}`, o.deliveredOn && `Delivered ${o.deliveredOn}`].filter(Boolean).join(" · "))))))))];
+        el("span", { class: "quiet" }, [o.ordered, plural(o.items.length, "product"), o.no && `Order ${o.no}`, o.deliveredOn && `Delivered ${o.deliveredOn}`].filter(Boolean).join(" · ")))))))),
+    state.version !== undefined && updates()];
+}
+
+// How the version number reads to her: 20261229191436 is when it was sent.
+const sentAt = v => { const d = new Date(String(v).replace(/^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)$/, "$1-$2-$3T$4:$5:$6Z")); return String(v).length !== 14 || isNaN(d) ? "" : ` App version from ${d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}.`; };
+function updates() {
+  const m = waitingFor("update");
+  return [el("h2", {}, "App updates"), el("p", { class: "quiet" }, `Updates arrive by themselves.${sentAt(state.version)}`),
+    m ? waiting(m) : [answer("update"), el("button", { class: "second", onclick: () => send("update", "update") }, "Check for updates now")]];
 }
 
 let pastOpen = false;
